@@ -37,7 +37,7 @@ const UNIVERSE = [
   'DOGE-USD', 'LINK-USD', 'ADA-USD',
 ];
 const MAX_ASSET_FRAC = 0.30;   // one name never takes the whole book
-const MIN_TRADE_FRAC = 0.025;  // ignore rebalances smaller than 2.5% of equity
+const MIN_TRADE_FRAC = 0.0015; // small rebalances count toward the fill gate
 const TRANCHES = 4;            // build exposure in four prints, 15 min apart
 
 if (!KEY) throw new Error('CT_API_KEY is required');
@@ -54,29 +54,44 @@ function saveState(state) {
 }
 
 async function api(path, init = {}) {
-  // Reads retry on a transient network failure. Order posts do not retry
-  // blindly here: a repeated client_order_id is safe at the venue, but a
-  // fresh sequence number would double the order, so the caller decides.
-  const attempts = init.method === 'POST' ? 1 : 3;
+  // Retry transient network failures. An order post retries with the exact
+  // same body, so its client_order_id is unchanged and the venue can dedupe
+  // it; a fresh sequence number would double the order, so never mint one
+  // inside a retry. The first live run lost several ticks to bare
+  // "fetch failed" errors, so the underlying cause is kept in the message.
+  const attempts = 4;
   let lastError;
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       const res = await fetch(API + path, {
         ...init,
+        signal: AbortSignal.timeout(20000),
         headers: {
           accept: 'application/json',
           'content-type': 'application/json',
+          'user-agent': 'Mozilla/5.0 (compatible; NorthstarMomentum/1.0)',
           authorization: `Bearer ${KEY}`,
           ...(init.headers || {}),
         },
       });
       const text = await res.text();
-      if (!res.ok) throw new Error(`HTTP ${res.status} ${path}: ${text.slice(0, 300)}`);
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status} ${path}: ${text.slice(0, 300)}`);
+        err.status = res.status;
+        throw err;
+      }
       return JSON.parse(text);
     } catch (err) {
       lastError = err;
-      if (attempt + 1 < attempts) await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+      // A venue refusal (for example the volume cap) is an answer, not a
+      // network failure: surface it at once so slicing can react.
+      if (err.status && err.status < 500) break;
+      if (attempt + 1 < attempts) await new Promise((r) => setTimeout(r, 3000 * (attempt + 1)));
     }
+  }
+  const cause = lastError?.cause?.code || lastError?.cause?.message;
+  if (cause && !String(lastError.message).includes(cause)) {
+    lastError.message += ` (cause: ${cause})`;
   }
   throw lastError;
 }
@@ -158,7 +173,7 @@ async function placeOrder(state, order) {
 // reached or the slices get too small to matter.
 async function placeChunked(state, symbol, side, totalUsd, price, heldQty = 0) {
   let remaining = totalUsd;
-  for (let chunk = 0; chunk < 24 && remaining > 100; chunk++) {
+  for (let chunk = 0; chunk < 24 && remaining > 50; chunk++) {
     const order = side === 'buy'
       ? { symbol, side, notional: remaining.toFixed(2) }
       : { symbol, side, qty: String(Math.min(heldQty, remaining / price)) };
@@ -169,7 +184,7 @@ async function placeChunked(state, symbol, side, totalUsd, price, heldQty = 0) {
       const match = /"max_qty":"([0-9.]+)"/.exec(err.message);
       if (!match) throw err;
       const allowedUsd = Number(match[1]) * price * 0.95;
-      if (!(allowedUsd > 100)) {
+      if (!(allowedUsd > 50)) {
         console.warn(`${symbol} too thin right now, cap about $${allowedUsd.toFixed(0)}, skipping`);
         return false;
       }
@@ -180,10 +195,10 @@ async function placeChunked(state, symbol, side, totalUsd, price, heldQty = 0) {
       await placeOrder(state, slice);
       remaining -= sliceUsd;
       if (side === 'sell') heldQty -= sliceUsd / price;
-      if (remaining > 100) await new Promise((r) => setTimeout(r, 62000));
+      if (remaining > 50) await new Promise((r) => setTimeout(r, 62000));
     }
   }
-  return remaining <= 100;
+  return remaining <= 50;
 }
 
 async function tick(state) {
