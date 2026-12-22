@@ -36,7 +36,7 @@ const UNIVERSE = [
   'BTC-USD', 'ETH-USD', 'SOL-USD', 'XRP-USD', 'HYPE-USD',
   'DOGE-USD', 'LINK-USD', 'ADA-USD',
 ];
-const MAX_ASSET_FRAC = 0.30;   // one name never takes the whole book
+const MAX_ASSET_FRAC = 0.08;   // one name never takes the whole book
 const MIN_TRADE_FRAC = 0.0015; // small rebalances count toward the fill gate
 const TRANCHES = 4;            // build exposure in four prints, 15 min apart
 
@@ -173,29 +173,28 @@ async function placeOrder(state, order) {
 // reached or the slices get too small to matter.
 async function placeChunked(state, symbol, side, totalUsd, price, heldQty = 0) {
   let remaining = totalUsd;
+  let sliceCapUsd = Infinity;
   for (let chunk = 0; chunk < 24 && remaining > 50; chunk++) {
+    // The cap moves with the minute window, and a slice sized at 95% of a
+    // stale cap was refused again in live trading, so slices use 60% of
+    // the last cap the venue quoted and shrink further on each refusal.
+    const sliceUsd = Math.min(remaining, sliceCapUsd);
     const order = side === 'buy'
-      ? { symbol, side, notional: remaining.toFixed(2) }
-      : { symbol, side, qty: String(Math.min(heldQty, remaining / price)) };
+      ? { symbol, side, notional: sliceUsd.toFixed(2) }
+      : { symbol, side, qty: String(Math.min(heldQty, sliceUsd / price)) };
     try {
       await placeOrder(state, order);
-      return true;
-    } catch (err) {
-      const match = /"max_qty":"([0-9.]+)"/.exec(err.message);
-      if (!match) throw err;
-      const allowedUsd = Number(match[1]) * price * 0.95;
-      if (!(allowedUsd > 50)) {
-        console.warn(`${symbol} too thin right now, cap about $${allowedUsd.toFixed(0)}, skipping`);
-        return false;
-      }
-      const sliceUsd = Math.min(remaining, allowedUsd);
-      const slice = side === 'buy'
-        ? { symbol, side, notional: sliceUsd.toFixed(2) }
-        : { symbol, side, qty: String(Math.min(heldQty, sliceUsd / price)) };
-      await placeOrder(state, slice);
       remaining -= sliceUsd;
       if (side === 'sell') heldQty -= sliceUsd / price;
       if (remaining > 50) await new Promise((r) => setTimeout(r, 62000));
+    } catch (err) {
+      const match = /"max_qty":"([0-9.]+)"/.exec(err.message);
+      if (!match) throw err;
+      sliceCapUsd = Number(match[1]) * price * 0.6;
+      if (!(sliceCapUsd > 50)) {
+        console.warn(`${symbol} too thin right now, cap about $${sliceCapUsd.toFixed(0)}, skipping`);
+        return false;
+      }
     }
   }
   return remaining <= 50;
