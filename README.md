@@ -7,9 +7,11 @@ make.fun. It trades spot only, long only, with no leverage.
 
 ## How it trades
 
-- **Universe.** Twelve liquid spot names that trade on both predicted.gg
-  and Coinbase: BTC, ETH, SOL, LTC, DOGE, XRP, AVAX, LINK, ADA, HYPE,
-  ALGO and SUI.
+- **Universe.** Eight liquid spot names that trade on both predicted.gg
+  and Coinbase: BTC, ETH, SOL, XRP, HYPE, DOGE, LINK and ADA. The venue
+  caps one order at 10% of the last minute's volume, so thin names that
+  cannot absorb a real position are excluded, and orders are sliced to
+  the size the venue allows, one slice per minute window.
 - **Signal.** Each name is scored every 15 minutes from public Coinbase
   hourly candles: 6-hour and 3-hour returns carry the most weight, the
   24-hour return confirms, and a fast-versus-slow EMA trend term rewards

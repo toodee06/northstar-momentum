@@ -28,10 +28,13 @@ const DRY = process.env.DRY_RUN === '1';
 const RACE_END = Date.parse('2026-12-23T12:00:00Z');
 const SPLIT_AT = Date.parse('2026-12-23T00:00:00Z');
 
-// Liquid spot names on predicted.gg that also trade on Coinbase.
+// Liquid spot names on predicted.gg that also trade on Coinbase. The
+// venue caps one order at 10% of the last minute's traded volume, so a
+// name that cannot absorb a real position is excluded however strong its
+// chart looks. That rule removes the thin altcoins from the book.
 const UNIVERSE = [
-  'BTC-USD', 'ETH-USD', 'SOL-USD', 'LTC-USD', 'DOGE-USD', 'XRP-USD',
-  'AVAX-USD', 'LINK-USD', 'ADA-USD', 'HYPE-USD', 'ALGO-USD', 'SUI-USD',
+  'BTC-USD', 'ETH-USD', 'SOL-USD', 'XRP-USD', 'HYPE-USD',
+  'DOGE-USD', 'LINK-USD', 'ADA-USD',
 ];
 const MAX_ASSET_FRAC = 0.30;   // one name never takes the whole book
 const MIN_TRADE_FRAC = 0.025;  // ignore rebalances smaller than 2.5% of equity
@@ -85,7 +88,9 @@ async function candles(symbol) {
   if (!res.ok) throw new Error(`candles ${symbol} HTTP ${res.status}`);
   const rows = await res.json();
   if (!Array.isArray(rows) || rows.length < 80) throw new Error(`candles ${symbol} too short`);
-  return rows.slice().reverse().map((r) => r[4]); // closes, oldest first
+  const closes = rows.slice().reverse().map((r) => r[4]); // oldest first
+  const dollarVolume = rows[1][5] * rows[1][4]; // last complete hour
+  return { closes, dollarVolume };
 }
 
 function ema(values, span) {
@@ -108,7 +113,7 @@ function hourlyVol(closes) {
 
 // Momentum score: recent strength counts most, the day trend confirms,
 // and a name under its slow average is penalised even if it bounced.
-function scoreSymbol(closes) {
+function scoreSymbol({ closes, dollarVolume }) {
   const fast = ema(closes.slice(-60), 12);
   const slow = ema(closes.slice(-120), 48);
   const trend = fast / slow - 1;
@@ -117,7 +122,7 @@ function scoreSymbol(closes) {
   // Divide by a volatility factor: a wild name must earn its concentration,
   // because split-to-split variance is exactly what the score taxes.
   const score = raw / (1 + 35 * vol);
-  return { score, price: closes[closes.length - 1], vol, r3: ret(closes, 3), trend };
+  return { score, price: closes[closes.length - 1], vol, dollarVolume, r3: ret(closes, 3), trend };
 }
 
 // Total exposure follows tape strength. Cash scores exactly par and par
@@ -144,6 +149,41 @@ async function placeOrder(state, order) {
   const status = accepted.order?.status || 'accepted';
   console.log(`${new Date().toISOString()} ${body.side} ${body.symbol} ${body.notional || body.qty} id=${clientOrderId} status=${status}`);
   return accepted;
+}
+
+// The venue refuses an order above 10% of the last minute's volume and
+// answers with the largest quantity it would take. Work with that rule
+// instead of fighting it: send the size the venue allows, wait for the
+// minute window to roll, and send the next slice, until the target is
+// reached or the slices get too small to matter.
+async function placeChunked(state, symbol, side, totalUsd, price, heldQty = 0) {
+  let remaining = totalUsd;
+  for (let chunk = 0; chunk < 24 && remaining > 100; chunk++) {
+    const order = side === 'buy'
+      ? { symbol, side, notional: remaining.toFixed(2) }
+      : { symbol, side, qty: String(Math.min(heldQty, remaining / price)) };
+    try {
+      await placeOrder(state, order);
+      return true;
+    } catch (err) {
+      const match = /"max_qty":"([0-9.]+)"/.exec(err.message);
+      if (!match) throw err;
+      const allowedUsd = Number(match[1]) * price * 0.95;
+      if (!(allowedUsd > 100)) {
+        console.warn(`${symbol} too thin right now, cap about $${allowedUsd.toFixed(0)}, skipping`);
+        return false;
+      }
+      const sliceUsd = Math.min(remaining, allowedUsd);
+      const slice = side === 'buy'
+        ? { symbol, side, notional: sliceUsd.toFixed(2) }
+        : { symbol, side, qty: String(Math.min(heldQty, sliceUsd / price)) };
+      await placeOrder(state, slice);
+      remaining -= sliceUsd;
+      if (side === 'sell') heldQty -= sliceUsd / price;
+      if (remaining > 100) await new Promise((r) => setTimeout(r, 62000));
+    }
+  }
+  return remaining <= 100;
 }
 
 async function tick(state) {
@@ -194,7 +234,7 @@ async function tick(state) {
   state.tranche = Math.min(TRANCHES, (state.tranche || 0) + 1);
   const buildFrac = state.tranche / TRANCHES;
 
-  const leaders = scored.filter((s) => s.score > 0 && s.r3 > -0.02).slice(0, 4);
+  const leaders = scored.filter((s) => s.score > 0 && s.r3 > -0.02 && s.dollarVolume > 80000).slice(0, 4);
   const picks = leaders.length ? leaders : scored.slice(0, 1);
   const weightSum = picks.reduce((a, s) => a + Math.sqrt(Math.max(s.score, 0.0004)), 0);
   const targets = new Map();
@@ -216,16 +256,18 @@ async function tick(state) {
     const targetValue = (targets.get(symbol)?.frac || 0) * equity;
     const delta = targetValue - heldValue;
     if (Math.abs(delta) < equity * MIN_TRADE_FRAC) continue;
-    if (delta > 0) {
-      const cash = Number(account.cash);
-      const notional = Math.min(delta, Math.max(cash - equity * 0.02, 0));
-      if (notional < equity * MIN_TRADE_FRAC) continue;
-      await placeOrder(state, { symbol, side: 'buy', notional: notional.toFixed(2) });
-    } else if (heldQty > 0) {
-      // Sell the exact held quantity when exiting fully; the venue
-      // refuses a sell even a hair above the holding.
-      const sellQty = targetValue <= 0 ? heldQty : Math.min(heldQty, Math.abs(delta) / mark);
-      await placeOrder(state, { symbol, side: 'sell', qty: String(sellQty) });
+    try {
+      if (delta > 0) {
+        const fresh = await api('/v1/account');
+        const notional = Math.min(delta, Math.max(Number(fresh.cash) - equity * 0.02, 0));
+        if (notional < equity * MIN_TRADE_FRAC) continue;
+        await placeChunked(state, symbol, 'buy', notional, mark);
+      } else if (heldQty > 0) {
+        await placeChunked(state, symbol, 'sell', Math.abs(delta), mark, heldQty);
+      }
+    } catch (err) {
+      // One refused name must not stop the rest of the book.
+      console.warn(`${symbol} order failed: ${err.message.slice(0, 200)}`);
     }
   }
   saveState(state);
