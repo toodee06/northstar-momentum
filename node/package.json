@@ -1,0 +1,1 @@
+{"description":"Live crypto momentum paper-trading bot for predicted.gg","engines":{"node":">=22"},"name":"northstar-momentum","private":true,"scripts":{"bind":"node bind.mjs","bot":"node bot.mjs"},"type":"module","version":"1.0.0"}
